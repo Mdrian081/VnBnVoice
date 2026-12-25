@@ -3,7 +3,41 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path android:fillColor="#5B21B6" android:pathData="M0,0h108v108h-108z" />
-    <path android:fillColor="#FFFFFF" android:pathData="M28,32h52a6,6 0 0 1 6,6v26a6,6 0 0 1 -6,6h-30l-14,12v-12h-8a6,6 0 0 1 -6,-6v-26a6,6 0 0 1 6,-6z" />
-    <path android:fillColor="#7C3AED" android:pathData="M42,50a4,4 0 1 0 0.1,0z M54,50a4,4 0 1 0 0.1,0z M66,50a4,4 0 0 0 0.1,0z" />
+    <!-- Deep midnight navy backdrop -->
+    <path
+        android:fillColor="#0B1120"
+        android:pathData="M0,0h108v108h-108z" />
+    <!-- Subtle violet glow ring -->
+    <path
+        android:fillColor="#1E1B4B"
+        android:pathData="M54,12a42,42 0 1 0 0.1,0z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#6366F1"
+        android:strokeWidth="2.5"
+        android:pathData="M54,15a39,39 0 1 0 0.1,0z" />
+    <!-- Modern speech bubble -->
+    <path
+        android:fillColor="#8B5CF6"
+        android:pathData="M29,31h50a9,9 0 0 1 9,9v22a9,9 0 0 1 -9,9h-27l-13,11v-11h-10a9,9 0 0 1 -9,-9v-22a9,9 0 0 1 9,-9z" />
+    <!-- Inner dark glass highlight -->
+    <path
+        android:fillColor="#121A2A"
+        android:pathData="M32,35h44a6,6 0 0 1 6,6v20a6,6 0 0 1 -6,6h-26l-9,7.5v-7.5h-9a6,6 0 0 1 -6,-6v-20a6,6 0 0 1 6,-6z" />
+    <!-- Cyan voice waveform bars -->
+    <path
+        android:fillColor="#22D3EE"
+        android:pathData="M38,47h4a2,2 0 0 1 2,2v4a2,2 0 0 1 -2,2h-4a2,2 0 0 1 -2,-2v-4a2,2 0 0 1 2,-2z" />
+    <path
+        android:fillColor="#22D3EE"
+        android:pathData="M47,42h4a2,2 0 0 1 2,2v14a2,2 0 0 1 -2,2h-4a2,2 0 0 1 -2,-2v-14a2,2 0 0 1 2,-2z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M56,39h4a2,2 0 0 1 2,2v20a2,2 0 0 1 -2,2h-4a2,2 0 0 1 -2,-2v-20a2,2 0 0 1 2,-2z" />
+    <path
+        android:fillColor="#22D3EE"
+        android:pathData="M65,44h4a2,2 0 0 1 2,2v10a2,2 0 0 1 -2,2h-4a2,2 0 0 1 -2,-2v-10a2,2 0 0 1 2,-2z" />
+    <path
+        android:fillColor="#A78BFA"
+        android:pathData="M74,48h3a1.5,1.5 0 0 1 1.5,1.5v3a1.5,1.5 0 0 1 -1.5,1.5h-3a1.5,1.5 0 0 1 -1.5,-1.5v-3a1.5,1.5 0 0 1 1.5,-1.5z" />
 </vector>

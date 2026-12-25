@@ -91,10 +91,18 @@ public class CaptureService extends Service {
     private static final int EXTRACT_BUDGET_MS = 22000;
     private static final int EXTRACT_PROGRESSIVE_BUDGET_MS = 7000;
     private static final int EXTRACT_RETRY_DELAY_MS = 2500;
-    private static final String[] TTS_STREAM_MODELS = {"gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"};
-    private static final String[] TTS_PLAIN_FALLBACKS = {"gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview"};
-    // Multimodal Live API models (WebSocket, audio streams back almost immediately; separate quota pool per model).
-    private static final String[] LIVE_MODELS = {"gemini-3.1-flash-live-preview", "gemini-3.8-live", "gemini-4-live", "gemini-2.5-flash-native-audio-preview-12-2025", "gemini-2.5-flash-native-audio-latest"};
+    private static final String[] TTS_STREAM_MODELS = {"gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"};
+    private static final String[] TTS_PLAIN_FALLBACKS = {"gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts", "gemini-3.1-flash-tts-preview"};
+    // Multimodal Live API models: prioritize stable gemini-3.8-live first, then fallbacks.
+    private static final String[] LIVE_MODELS = {"gemini-3.8-live", "gemini-4-live", "gemini-3.1-flash-live-preview", "gemini-2.5-flash-native-audio-preview-12-2025", "gemini-2.5-flash-native-audio-latest"};
+    private static final String LIVE_SYSTEM_INSTRUCTION =
+            "You are an expressive Bengali voice actor for visual novel dialogue. " +
+            "For every user turn, speak ONLY the exact Bengali line provided inside quotes aloud, with the requested emotion and character delivery. " +
+            "Never add greetings, commentary, English words, translations, or extra sentences.";
+    private static final java.security.SecureRandom WS_RNG = new java.security.SecureRandom();
+    private static final long LIVE_MAX_AGE_MS = 8 * 60_000L;
+    private static final long LIVE_MAX_IDLE_MS = 90_000L;
+    private static final int LIVE_MAX_TURNS = 12;
 
     private static final String EXTRACT_INSTRUCTION =
             "This image has TWO stacked parts: TOP = the game scene with the character(s), BOTTOM = a crop of the visual-novel dialogue box (with the speaker name tag near it)." +
@@ -162,9 +170,8 @@ public class CaptureService extends Service {
     public static volatile boolean alive = false;
     private volatile int lineSeq = 0;
     private volatile AudioTrack activeTrack = null;
-    private final java.util.concurrent.atomic.AtomicReference<Socket> activeSock = new java.util.concurrent.atomic.AtomicReference<>();
-    private volatile String streamDownModel = "";
-    private volatile long streamDownUntil = 0;
+    private final java.util.concurrent.ConcurrentHashMap<Long, java.util.concurrent.atomic.AtomicReference<Socket>> activeSocks = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<String, Long> streamDownUntilMap = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Map<String, Long> ttsQuotaDownUntil = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Map<String, Long> extractDownUntil = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Map<String, LiveSession> liveSessions = new java.util.concurrent.ConcurrentHashMap<>();
@@ -180,6 +187,14 @@ public class CaptureService extends Service {
         @Override public void run() { wakeTickSoon(); }
     };
 
+    private java.util.concurrent.atomic.AtomicReference<Socket> sockTracker(long seq) {
+        return activeSocks.computeIfAbsent(seq, k -> new java.util.concurrent.atomic.AtomicReference<>());
+    }
+
+    private void releaseSockTracker(long seq) {
+        activeSocks.remove(seq);
+    }
+
     private void wakeTickSoon() {
         try {
             if (!running || ch == null) return;
@@ -193,6 +208,12 @@ public class CaptureService extends Service {
                 @Override public void onSharedPreferenceChanged(SharedPreferences sp, String key) {
                     if ("relay_base".equals(key) || "proxy_addr".equals(key) || "proxy_auth".equals(key)) {
                         onNetworkChanged();
+                    } else if ("voice_speed".equals(key)) {
+                        float spd = getVoiceSpeed();
+                        applySpeedToTrack(activeTrack, spd);
+                        mainHandler.post(() -> applySpeedToPlayer(player, spd));
+                    } else if ("overlay_size".equals(key) || "overlay_opacity".equals(key)) {
+                        mainHandler.post(CaptureService.this::applyOverlayStyle);
                     } else if ("a11y_text".equals(key)) {
                         // Accessibility saw new screen text: run a capture tick right now (not at next poll),
                         // and again after the settle gap so the final path fires promptly when typing stops.
@@ -207,12 +228,23 @@ public class CaptureService extends Service {
 
     private static class LiveSession {
         final String model, voice;
+        final long createdAt = SystemClock.uptimeMillis();
+        volatile long lastUsedAt = createdAt;
+        volatile int turnsUsed = 0;
+        volatile boolean closeAfterTurn = false;
         Socket socket;
         java.io.BufferedInputStream in;
         java.io.OutputStream out;
         volatile boolean setupDone = false;
         volatile boolean dead = false;
         LiveSession(String m, String v) { model = m; voice = v; }
+        boolean isFresh() {
+            if (dead || !setupDone || closeAfterTurn || socket == null || socket.isClosed()) return false;
+            long now = SystemClock.uptimeMillis();
+            if (now - createdAt > LIVE_MAX_AGE_MS) return false;
+            if (now - lastUsedAt > LIVE_MAX_IDLE_MS) return false;
+            return turnsUsed < LIVE_MAX_TURNS;
+        }
         void closeQuiet() {
             dead = true;
             try { if (socket != null) socket.close(); } catch (Exception ignored) {}
@@ -290,8 +322,7 @@ public class CaptureService extends Service {
             Net.clearDnsCache();
             extractDownUntil.clear();
             ttsQuotaDownUntil.clear();
-            streamDownModel = "";
-            streamDownUntil = 0;
+            streamDownUntilMap.clear();
             retryAfterMs = 0;
             retryStep = 0;
             closeAllLiveSessions();
@@ -361,6 +392,7 @@ public class CaptureService extends Service {
             stopPlaybackAsync();
             abortActiveConn();
             setupVirtualDisplay();
+            mainHandler.post(this::refreshOverlayBounds);
         });
     }
 
@@ -494,20 +526,27 @@ public class CaptureService extends Service {
             }
 
             long now = SystemClock.uptimeMillis();
-            // Dialogue-box heuristic (these games use a light-blue box): fraction of blue-ish samples in the band.
+            // Color-agnostic dialogue-box heuristic: works for dark, white, cream, pink, translucent, or blue boxes
+            // by combining crisp horizontal text-edge transitions with a light-blue box bonus.
             boolean boxNow = false;
             try {
-                int stepX = Math.max(1, bw / 24), stepY = Math.max(1, bh / 10);
-                int blue = 0, total = 0;
+                int stepX = Math.max(1, bw / 28), stepY = Math.max(1, bh / 12);
+                int blue = 0, edges = 0, total = 0;
                 for (int yy = top; yy < top + bh; yy += stepY) {
+                    int prevLum = -1;
                     for (int xx = left; xx < left + bw; xx += stepX) {
                         int c = small.getPixel(xx, yy);
                         int r = (c >> 16) & 0xff, g = (c >> 8) & 0xff, b = c & 0xff;
+                        int lum = (r * 77 + g * 151 + b * 28) >> 8;
                         total++;
                         if (b > r + 30 && b > g + 10 && b > 110) blue++;
+                        if (prevLum >= 0 && Math.abs(lum - prevLum) >= 42) edges++;
+                        prevLum = lum;
                     }
                 }
-                boxNow = total > 0 && blue * 100 >= total * 25;
+                boolean blueBox = total > 0 && blue * 100 >= total * 22;
+                boolean textContrast = total > 0 && edges * 100 >= total * 8 && edges * 100 <= total * 68;
+                boxNow = blueBox || textContrast;
                 if (boxNow) lastBoxSeenAt = now;
             } catch (Exception ignored) {}
             boolean changed;
@@ -1168,7 +1207,10 @@ public class CaptureService extends Service {
     }
 
     private void abortActiveConn() {
-        Net.abort(activeSock);
+        for (java.util.Map.Entry<Long, java.util.concurrent.atomic.AtomicReference<Socket>> e : activeSocks.entrySet()) {
+            Net.abort(e.getValue());
+        }
+        activeSocks.clear();
         LiveSession s = activeLive;
         if (s != null) s.closeQuiet();
     }
@@ -1336,22 +1378,38 @@ public class CaptureService extends Service {
         return new JSONObject(cleaned.substring(s, e + 1));
     }
 
-    private JSONObject ttsBody(String textBn, String voice, String style) throws Exception {
-        String prompt;
-        if (style != null && !style.trim().isEmpty()) {
-            prompt = "Speak ONLY the following Bengali line aloud, nothing else. Delivery style: " + style.trim()
-                    + ". Keep the emotion natural and expressive, matching the punctuation.\nLine: \"" + textBn + "\"";
+    private static boolean isGemini38Tts(String model) {
+        return model != null && model.contains("3.8") && model.contains("tts");
+    }
+
+    /** Build TTS request body. Gemini 3.8 TTS treats text strictly as a verbatim transcript and reads style from speech_metadata. */
+    private JSONObject ttsBody(String model, String textBn, String voice, String style) throws Exception {
+        JSONObject part = new JSONObject();
+        if (isGemini38Tts(model)) {
+            part.put("text", textBn);
+            if (style != null && !style.trim().isEmpty()) {
+                part.put("speech_metadata", new JSONObject().put("style", style.trim()));
+            }
         } else {
-            prompt = "Speak ONLY the following Bengali line aloud, nothing else, naturally and expressively.\nLine: \"" + textBn + "\"";
+            String prompt;
+            if (style != null && !style.trim().isEmpty()) {
+                prompt = "Speak ONLY the following Bengali line aloud, nothing else. Delivery style: " + style.trim()
+                        + ". Keep the emotion natural and expressive, matching the punctuation.\nLine: \"" + textBn + "\"";
+            } else {
+                prompt = "Speak ONLY the following Bengali line aloud, nothing else, naturally and expressively.\nLine: \"" + textBn + "\"";
+            }
+            part.put("text", prompt);
         }
         JSONObject speech = new JSONObject().put("voiceConfig",
                 new JSONObject().put("prebuiltVoiceConfig", new JSONObject().put("voiceName", voice)));
         JSONObject gen = new JSONObject()
                 .put("responseModalities", new JSONArray().put("AUDIO"))
                 .put("speechConfig", speech);
+        JSONObject content = new JSONObject()
+                .put("role", "user")
+                .put("parts", new JSONArray().put(part));
         return new JSONObject()
-                .put("contents", new JSONArray().put(new JSONObject().put("parts",
-                        new JSONArray().put(new JSONObject().put("text", prompt)))))
+                .put("contents", new JSONArray().put(content))
                 .put("generationConfig", gen);
     }
 
@@ -1364,13 +1422,13 @@ public class CaptureService extends Service {
         long framesWritten = 0;
         long firstChunkAt = 0;
         try {
-            byte[] out = ttsBody(textBn, voice, style).toString().getBytes(StandardCharsets.UTF_8);
+            byte[] out = ttsBody(model, textBn, voice, style).toString().getBytes(StandardCharsets.UTF_8);
             java.util.Map<String, String> headers = new java.util.HashMap<>();
             headers.put("Content-Type", "application/json; charset=utf-8");
             headers.put("x-goog-api-key", apiKey);
             headers.put("Accept", "text/event-stream");
             hs = Net.open(netStore, "POST", Net.apiUrl(netStore, model, "streamGenerateContent", "alt=sse"),
-                    headers, out, 6000, 7000, activeSock, () -> isStale(seq));
+                    headers, out, 6000, 10000, sockTracker(seq), () -> isStale(seq));
             if (isStale(seq)) throw new IOException("stale");
             if (hs.code != 200) {
                 String err = hs.readErrorBody();
@@ -1427,7 +1485,10 @@ public class CaptureService extends Service {
                             n -= n % frameBytes;
                             if (n <= 0) break;
                             int wr = track.write(pcm, off, n, AudioTrack.WRITE_BLOCKING);
-                            if (wr < 0) throw new IOException("AudioTrack write " + wr);
+                            if (wr < 0) {
+                                if (isStale(seq)) return false;
+                                throw new IOException("AudioTrack write " + wr);
+                            }
                             if (wr == 0) { Thread.sleep(5); continue; }
                             off += wr;
                             framesWritten += wr / frameBytes;
@@ -1437,12 +1498,13 @@ public class CaptureService extends Service {
             }
             if (track == null) throw new IOException("TTS অডিও দেয়নি");
             if (firstChunkAt == 0) firstChunkAt = SystemClock.uptimeMillis();
+            float speed = getVoiceSpeed();
             long deadline = SystemClock.uptimeMillis() + 120000;
             while (!isStale(seq) && SystemClock.uptimeMillis() < deadline) {
                 long head = track.getPlaybackHeadPosition() & 0xffffffffL;
                 long remainFrames = framesWritten - head;
                 if (remainFrames <= 0) break;
-                long remainMs = remainFrames * 1000L / Math.max(1, rate);
+                long remainMs = (long) (remainFrames * 1000L / Math.max(1f, rate * speed));
                 if (remainMs <= 20) break;
                 Thread.sleep(Math.min(60, remainMs));
             }
@@ -1459,6 +1521,7 @@ public class CaptureService extends Service {
             }
             if (br != null) try { br.close(); } catch (Exception ignored) {}
             if (hs != null) hs.close();
+            releaseSockTracker(seq);
         }
     }
 
@@ -1490,7 +1553,7 @@ public class CaptureService extends Service {
 
     private static void wsSendFrame(LiveSession s, int opcode, byte[] payload) throws Exception {
         byte[] mask = new byte[4];
-        new java.security.SecureRandom().nextBytes(mask);
+        WS_RNG.nextBytes(mask);
         java.io.ByteArrayOutputStream h = new java.io.ByteArrayOutputStream();
         h.write(0x80 | opcode);
         int len = payload.length;
@@ -1518,9 +1581,11 @@ public class CaptureService extends Service {
         wsSendFrame(s, 0x1, text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
-    // Reads one complete WS message (handles fragmentation + ping/pong). Null on close frame/EOF clean end.
+    // Reads one complete WS message (handles text/binary, fragmentation, ping/pong, close code logging).
+    // Returns null on clean close/EOF; throws IOException containing close code if server closed abnormally.
     private static String wsReadMessage(LiveSession s) throws Exception {
         java.io.ByteArrayOutputStream msg = new java.io.ByteArrayOutputStream();
+        int msgOp = -1;
         while (true) {
             int b1 = s.in.read();
             if (b1 == -1) return null;
@@ -1546,7 +1611,19 @@ public class CaptureService extends Service {
                 try { wsSendFrame(s, 0xA, payload); } catch (Exception ignored) {}
                 continue;
             }
-            if (op == 0x8) return null; // close
+            if (op == 0xA) continue; // pong
+            if (op == 0x8) { // close frame: inspect code + reason for diagnostics
+                if (payload.length >= 2) {
+                    int code = ((payload[0] & 0xff) << 8) | (payload[1] & 0xff);
+                    String reason = payload.length > 2 ? new String(payload, 2, payload.length - 2, StandardCharsets.UTF_8) : "";
+                    if (code != 1000 && code != 1001) {
+                        throw new IOException("ws close " + code + (reason.isEmpty() ? "" : ": " + reason));
+                    }
+                }
+                return null;
+            }
+            if (op == 0x1 || op == 0x2) msgOp = op;
+            if (msgOp == -1 && op == 0x0) continue;
             msg.write(payload);
             if (fin) break;
         }
@@ -1561,19 +1638,20 @@ public class CaptureService extends Service {
             int port = Integer.parseInt(ep[1]);
             String path = ep[2];
             boolean tls = "1".equals(ep[3]);
-            Socket plain = Net.connectTunnel(netStore, host, port, 6000, () -> isStale(seq));
+            Socket plain = Net.connectTunnel(netStore, host, port, 6500, () -> isStale(seq));
+            if (isStale(seq)) { try { plain.close(); } catch (Exception ignored) {} throw new IOException("stale"); }
             Socket sock;
             if (tls) {
-                sock = Net.tlsWrap(plain, host, port, 9000);
+                sock = Net.tlsWrap(plain, host, port, 15000);
             } else {
-                plain.setSoTimeout(9000);
+                plain.setSoTimeout(15000);
                 sock = plain;
             }
             s.socket = sock;
             s.out = sock.getOutputStream();
             s.in = new java.io.BufferedInputStream(sock.getInputStream());
             byte[] kb = new byte[16];
-            new java.security.SecureRandom().nextBytes(kb);
+            WS_RNG.nextBytes(kb);
             String wsKey = Base64.encodeToString(kb, Base64.NO_WRAP);
             boolean defaultPort = (tls && port == 443) || (!tls && port == 80);
             String req = "GET " + path + " HTTP/1.1\r\n"
@@ -1598,27 +1676,46 @@ public class CaptureService extends Service {
                 }
             }
             String headers = new String(hb.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
-            if (!headers.startsWith("HTTP/1.1 101")) {
-                String first = headers.split("\r\n")[0];
-                // Some servers reject the upgrade with a JSON error/body; keep the status line only.
-                throw new IOException("HTTP " + first.replace("HTTP/1.1 ", "").trim());
+            String[] hLines = headers.split("\r\n");
+            String first = hLines.length > 0 ? hLines[0] : "";
+            String firstUp = first.toUpperCase();
+            if (!firstUp.contains(" 101")) {
+                throw new IOException("HTTP " + first.replaceFirst("(?i)HTTP/1\\.[01]\\s*", "").trim());
             }
+            String expectedAccept = Net.computeWsAcceptKey(wsKey);
+            if (expectedAccept != null) {
+                for (String hl : hLines) {
+                    if (hl.toLowerCase().startsWith("sec-websocket-accept:")) {
+                        String got = hl.substring(hl.indexOf(':') + 1).trim();
+                        if (!expectedAccept.equals(got)) throw new IOException("ws accept mismatch");
+                        break;
+                    }
+                }
+            }
+            if (isStale(seq)) throw new IOException("stale");
+
             JSONObject speech = new JSONObject().put("voiceConfig",
                     new JSONObject().put("prebuiltVoiceConfig", new JSONObject().put("voiceName", voice)));
-            JSONObject setup = new JSONObject().put("setup", new JSONObject()
+            JSONObject sysInst = new JSONObject().put("parts",
+                    new JSONArray().put(new JSONObject().put("text", LIVE_SYSTEM_INSTRUCTION)));
+            JSONObject setupBody = new JSONObject()
                     .put("model", "models/" + model)
                     .put("generationConfig", new JSONObject()
                             .put("responseModalities", new JSONArray().put("AUDIO"))
-                            .put("speechConfig", speech)));
+                            .put("speechConfig", speech))
+                    .put("systemInstruction", sysInst);
+            JSONObject setup = new JSONObject().put("setup", setupBody);
             wsSendText(s, setup.toString());
-            long deadline = SystemClock.uptimeMillis() + 10000;
+            long deadline = SystemClock.uptimeMillis() + 12000;
             while (SystemClock.uptimeMillis() < deadline) {
+                if (isStale(seq)) throw new IOException("stale");
                 String msg = wsReadMessage(s);
                 if (msg == null) throw new IOException("live closed during setup");
                 JSONObject o = new JSONObject(msg);
                 if (o.has("error")) throw new IOException(liveErrorMsg(o));
                 if (o.has("setupComplete")) {
                     s.setupDone = true;
+                    s.lastUsedAt = SystemClock.uptimeMillis();
                     return s;
                 }
             }
@@ -1629,11 +1726,12 @@ public class CaptureService extends Service {
         }
     }
 
-    /** Speak one line through the Multimodal Live API on a pooled per-voice session; streams PCM to AudioTrack. */
+    /** Speak one line through the Multimodal Live API on a healthy pooled per-voice session; streams PCM to AudioTrack. */
     private boolean liveTts(String model, String apiKey, String textBn, String voice, String style, long seq, long t0, long tExtract) throws Exception {
         String key = model + "|" + voice;
         LiveSession s = liveSessions.get(key);
-        if (s == null || s.dead || !s.setupDone) {
+        if (s == null || !s.isFresh()) {
+            if (s != null) discardLive(s);
             s = connectLive(model, voice, apiKey, seq);
             liveSessions.put(key, s);
         }
@@ -1644,20 +1742,19 @@ public class CaptureService extends Service {
             long framesWritten = 0;
             long firstChunkAt = 0;
             try {
-                if (s.dead || !s.setupDone) throw new IOException("live session dead");
-                String prompt;
-                if (style != null && !style.trim().isEmpty()) {
-                    prompt = "Speak ONLY the following Bengali line aloud, nothing else. Delivery style: " + style.trim()
-                            + ". Keep the emotion natural and expressive, matching the punctuation.\nLine: \"" + textBn + "\"";
-                } else {
-                    prompt = "Speak ONLY the following Bengali line aloud, nothing else, naturally and expressively.\nLine: \"" + textBn + "\"";
-                }
+                if (!s.isFresh()) throw new IOException("live session expired");
+                String prompt = (style != null && !style.trim().isEmpty())
+                        ? "Delivery: " + style.trim() + "\n\"" + textBn + "\""
+                        : "\"" + textBn + "\"";
                 JSONObject turn = new JSONObject().put("clientContent", new JSONObject()
                         .put("turns", new JSONArray().put(new JSONObject()
                                 .put("role", "user")
                                 .put("parts", new JSONArray().put(new JSONObject().put("text", prompt)))))
                         .put("turnComplete", true));
                 wsSendText(s, turn.toString());
+                s.turnsUsed++;
+                s.lastUsedAt = SystemClock.uptimeMillis();
+
                 while (true) {
                     if (isStale(seq)) {
                         discardLive(s);
@@ -1667,8 +1764,16 @@ public class CaptureService extends Service {
                     if (msg == null) throw new IOException("live connection closed");
                     JSONObject o = new JSONObject(msg);
                     if (o.has("error")) throw new IOException(liveErrorMsg(o));
+                    if (o.has("goAway")) {
+                        // Server asked us to drain/reconnect soon; finish current line then drop session cleanly.
+                        s.closeAfterTurn = true;
+                    }
                     JSONObject sc = o.optJSONObject("serverContent");
                     if (sc == null) continue;
+                    if (sc.optBoolean("interrupted", false)) {
+                        if (framesWritten > 0) break;
+                        continue;
+                    }
                     JSONObject mt = sc.optJSONObject("modelTurn");
                     JSONArray ps = mt == null ? null : mt.optJSONArray("parts");
                     if (ps != null) {
@@ -1708,7 +1813,10 @@ public class CaptureService extends Service {
                                 n -= n % frameBytes;
                                 if (n <= 0) break;
                                 int wr = track.write(pcm, off, n, AudioTrack.WRITE_BLOCKING);
-                                if (wr < 0) throw new IOException("AudioTrack write " + wr);
+                                if (wr < 0) {
+                                    if (isStale(seq)) return false;
+                                    throw new IOException("AudioTrack write " + wr);
+                                }
                                 if (wr == 0) { Thread.sleep(5); continue; }
                                 off += wr;
                                 framesWritten += wr / frameBytes;
@@ -1716,15 +1824,20 @@ public class CaptureService extends Service {
                         }
                     }
                     if (sc.optBoolean("turnComplete", false)) break;
+                    if (sc.optBoolean("generationComplete", false) && framesWritten > 0) {
+                        s.lastUsedAt = SystemClock.uptimeMillis();
+                    }
                 }
                 if (track == null) throw new IOException("live: no audio");
-                if (firstChunkAt == 0) firstChunkAt = SystemClock.uptimeMillis();
+                s.lastUsedAt = SystemClock.uptimeMillis();
+                if (s.closeAfterTurn || s.turnsUsed >= LIVE_MAX_TURNS) discardLive(s);
+                float speed = getVoiceSpeed();
                 long deadline = SystemClock.uptimeMillis() + 120000;
                 while (!isStale(seq) && SystemClock.uptimeMillis() < deadline) {
                     long head = track.getPlaybackHeadPosition() & 0xffffffffL;
                     long remainFrames = framesWritten - head;
                     if (remainFrames <= 0) break;
-                    long remainMs = remainFrames * 1000L / Math.max(1, rate);
+                    long remainMs = (long) (remainFrames * 1000L / Math.max(1f, rate * speed));
                     if (remainMs <= 20) break;
                     Thread.sleep(Math.min(60, remainMs));
                 }
@@ -1778,8 +1891,7 @@ public class CaptureService extends Service {
             }
             if (!anyUsable) {
                 ttsQuotaDownUntil.clear();
-                streamDownModel = "";
-                streamDownUntil = 0;
+                streamDownUntilMap.clear();
             }
         }
 
@@ -1830,7 +1942,8 @@ public class CaptureService extends Service {
 
             boolean useStream = Arrays.asList(TTS_STREAM_MODELS).contains(model);
             long now = SystemClock.uptimeMillis();
-            if (useStream && model.equals(streamDownModel) && now < streamDownUntil) useStream = false;
+            Long sdUntil = streamDownUntilMap.get(model);
+            if (useStream && sdUntil != null && now < sdUntil) useStream = false;
             if (useStream) {
                 for (String voice : voices) {
                     Long u = ttsQuotaDownUntil.get(model + "|" + voice);
@@ -1847,8 +1960,7 @@ public class CaptureService extends Service {
                         String m = e.getMessage() == null ? "" : e.getMessage();
                         String low = m.toLowerCase();
                         if (hardNetFail(e) || Net.isAuthError(m)) throw e;
-                        streamDownModel = model;
-                        streamDownUntil = SystemClock.uptimeMillis() + 60000L;
+                        streamDownUntilMap.put(model, SystemClock.uptimeMillis() + 60000L);
                         if (m.contains("429") || low.contains("quota") || m.contains("RESOURCE_EXHAUSTED")) {
                             ttsQuotaDownUntil.put(model + "|" + voice, SystemClock.uptimeMillis() + 60000L);
                             continue; // per-voice quota: try the next voice on this model
@@ -1926,12 +2038,38 @@ public class CaptureService extends Service {
         return def;
     }
 
+    private float getVoiceSpeed() {
+        float s = getF("voice_speed", 1.0f);
+        if (Float.isNaN(s) || Float.isInfinite(s)) return 1.0f;
+        return Math.max(0.75f, Math.min(1.50f, s));
+    }
+
+    private static void applySpeedToTrack(AudioTrack track, float speed) {
+        if (track == null) return;
+        try {
+            android.media.PlaybackParams pp = new android.media.PlaybackParams();
+            pp.setSpeed(Math.max(0.75f, Math.min(1.50f, speed)));
+            pp.setPitch(1.0f);
+            track.setPlaybackParams(pp);
+        } catch (Exception ignored) {}
+    }
+
+    private static void applySpeedToPlayer(MediaPlayer mp, float speed) {
+        if (mp == null) return;
+        try {
+            android.media.PlaybackParams pp = new android.media.PlaybackParams();
+            pp.setSpeed(Math.max(0.75f, Math.min(1.50f, speed)));
+            pp.setPitch(1.0f);
+            mp.setPlaybackParams(pp);
+        } catch (Exception ignored) {}
+    }
+
     private AudioTrack createAudioTrack(int rate, int channels) {
         try {
             int chMask = channels >= 2 ? android.media.AudioFormat.CHANNEL_OUT_STEREO : android.media.AudioFormat.CHANNEL_OUT_MONO;
             int minBuf = AudioTrack.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
             if (minBuf <= 0) return null;
-            return new AudioTrack.Builder()
+            AudioTrack track = new AudioTrack.Builder()
                     .setAudioAttributes(new AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -1944,6 +2082,8 @@ public class CaptureService extends Service {
                     .setBufferSizeInBytes(Math.max(minBuf * 2, 8192))
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build();
+            applySpeedToTrack(track, getVoiceSpeed());
+            return track;
         } catch (Exception e) {
             Log.w(TAG, "createAudioTrack failed: " + e);
             return null;
@@ -1952,7 +2092,7 @@ public class CaptureService extends Service {
 
     private byte[] tts(String apiKey, String model, String textBn, String voice, String style, long seq) throws Exception {
         if (isStale(seq)) throw new IOException("stale");
-        JSONObject body = ttsBody(textBn, voice, style);
+        JSONObject body = ttsBody(model, textBn, voice, style);
         String resp = postModel(apiKey, model, body, 60000, seq, 2);
         if (isStale(seq)) throw new IOException("stale");
         JSONObject root = new JSONObject(resp);
@@ -2028,7 +2168,7 @@ public class CaptureService extends Service {
                 headers.put("Content-Type", "application/json; charset=utf-8");
                 headers.put("x-goog-api-key", apiKey);
                 headers.put("Accept", "application/json");
-                Net.Resp resp = Net.request(netStore, "POST", urlStr, headers, out, 4500, readTimeoutMs, activeSock, () -> isStale(seq));
+                Net.Resp resp = Net.request(netStore, "POST", urlStr, headers, out, 4500, readTimeoutMs, sockTracker(seq), () -> isStale(seq));
                 if (isStale(seq)) throw new IOException("stale");
                 if (resp.ok()) return resp.body;
                 IOException err = new IOException(httpError(resp.code, resp.body));
@@ -2040,6 +2180,8 @@ public class CaptureService extends Service {
                 if (isStale(seq)) throw new IOException("stale");
                 String m = e.getMessage();
                 if (m != null && ((m.startsWith("HTTP 4") && !m.startsWith("HTTP 408")) || "cancelled".equals(m) || "stale".equals(m))) throw e;
+            } finally {
+                releaseSockTracker(seq);
             }
             if (attempt < maxAttempts && !isStale(seq)) {
                 try { Thread.sleep(250L * attempt); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw new IOException("cancelled"); }
@@ -2210,6 +2352,7 @@ public class CaptureService extends Service {
                 mp.setDataSource(f.getAbsolutePath());
                 mp.setOnCompletionListener(m -> setStatus("শুনছি…"));
                 mp.prepare();
+                applySpeedToPlayer(mp, getVoiceSpeed());
                 requestDuckFocus();
                 mp.start();
                 player = mp;
@@ -2228,8 +2371,16 @@ public class CaptureService extends Service {
         return ok.get() && !isStale(seq);
     }
 
-    /** Barge-in: when a new line starts typing, stop the previous line's audio (MediaPlayer fallback). */
+    /** Real barge-in: immediately stops BOTH MediaPlayer fallback AND streaming/Live AudioTrack. */
     private void stopPlaybackAsync() {
+        AudioTrack at = activeTrack;
+        if (at != null) {
+            try {
+                at.pause();
+                at.flush();
+                at.stop();
+            } catch (Exception ignored) {}
+        }
         if (player == null) return;
         mainHandler.post(() -> {
             MediaPlayer p = player;
@@ -2292,35 +2443,75 @@ public class CaptureService extends Service {
         } catch (Exception ignored) {}
     }
 
+    private WindowManager.LayoutParams overlayLp;
+    private GradientDrawable overlayBg;
+
+    private void applyOverlayStyle() {
+        try {
+            int sizeIdx = clampInt(prefs.getInt("overlay_size", 1), 0, 2);
+            int opPct = clampInt(prefs.getInt("overlay_opacity", 88), 55, 100);
+            int alpha = Math.round(opPct * 2.55f);
+            if (overlayBg != null) {
+                overlayBg.setColor((alpha << 24) | 0x0E1525);
+            }
+            float baseSize = sizeIdx == 0 ? 12f : (sizeIdx == 2 ? 16f : 14f);
+            float expSize = baseSize + 1f;
+            if (tvText != null) {
+                tvText.setTextSize(overlayExpanded ? expSize : baseSize);
+                tvText.setMaxLines(overlayExpanded ? 6 : (sizeIdx == 2 ? 3 : 2));
+                tvText.setMaxWidth(overlayMaxWidth);
+            }
+            if (tvStatus != null) {
+                tvStatus.setTextSize(overlayExpanded ? 11f : 9.5f);
+            }
+            if (overlay != null) overlay.requestLayout();
+        } catch (Exception ignored) {}
+    }
+
+    private void refreshOverlayBounds() {
+        try {
+            if (wm == null || overlay == null || overlayLp == null) return;
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            overlayMaxWidth = Math.max(dp(180), (int) (dm.widthPixels * 0.42f));
+            overlayLp.x = clampInt(overlayLp.x, 0, Math.max(0, dm.widthPixels - dp(80)));
+            overlayLp.y = clampInt(overlayLp.y, 0, Math.max(0, dm.heightPixels - dp(60)));
+            if (tvText != null) tvText.setMaxWidth(overlayMaxWidth);
+            wm.updateViewLayout(overlay, overlayLp);
+        } catch (Exception ignored) {}
+    }
+
     private void showOverlay() {
         if (!Settings.canDrawOverlays(this)) { Log.w(TAG, "no overlay permission"); return; }
         try {
             wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-            int screenW = getResources().getDisplayMetrics().widthPixels;
-            overlayMaxWidth = (int) (screenW * 0.36f);
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            overlayMaxWidth = Math.max(dp(180), (int) (dm.widthPixels * 0.42f));
 
             FrameLayout root = new FrameLayout(this);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(0xD8101822);
-            bg.setCornerRadius(dp(10));
-            bg.setStroke(dp(1), 0x55FFFFFF);
-            root.setBackground(bg);
+            overlayBg = new GradientDrawable();
+            int opPct = clampInt(prefs.getInt("overlay_opacity", 88), 55, 100);
+            overlayBg.setColor((Math.round(opPct * 2.55f) << 24) | 0x0E1525);
+            overlayBg.setCornerRadius(dp(12));
+            overlayBg.setStroke(dp(1), 0x6622D3EE);
+            root.setBackground(overlayBg);
 
             LinearLayout col = new LinearLayout(this);
             col.setOrientation(LinearLayout.VERTICAL);
-            col.setPadding(dp(10), dp(6), dp(10), dp(6));
+            // Generous right padding prevents Bengali text from overlapping the ✕ button.
+            col.setPadding(dp(12), dp(8), dp(42), dp(8));
 
             tvText = new TextView(this);
-            tvText.setTextColor(0xFFF2F6FA);
-            tvText.setTextSize(13);
+            tvText.setTextColor(0xFFF1F5F9);
+            tvText.setTextSize(14);
+            tvText.setLineSpacing(dp(2), 1.15f);
             tvText.setMaxWidth(overlayMaxWidth);
             tvText.setMaxLines(2);
             tvText.setText("🎧 শুনছি…");
             col.addView(tvText);
 
             tvStatus = new TextView(this);
-            tvStatus.setTextColor(0xFF9FB3C8);
-            tvStatus.setTextSize(9);
+            tvStatus.setTextColor(0xFF7DD3FC);
+            tvStatus.setTextSize(9.5f);
             tvStatus.setMaxLines(1);
             tvStatus.setText(prefs.getString("status", ""));
             col.addView(tvStatus);
@@ -2337,9 +2528,12 @@ public class CaptureService extends Service {
 
             TextView close = new TextView(this);
             close.setText("✕");
-            close.setTextColor(0xFF9FB3C8);
+            close.setTextColor(0xFF94A3B8);
             close.setTextSize(14);
-            close.setPadding(dp(12), dp(6), dp(12), dp(10));
+            close.setGravity(Gravity.CENTER);
+            close.setMinimumWidth(dp(38));
+            close.setMinimumHeight(dp(38));
+            close.setPadding(dp(8), dp(6), dp(8), dp(6));
             FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                     Gravity.TOP | Gravity.END);
@@ -2359,8 +2553,9 @@ public class CaptureService extends Service {
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                     PixelFormat.TRANSLUCENT);
             lp.gravity = Gravity.TOP | Gravity.START;
-            lp.x = dp(8);
-            lp.y = dp(90);
+            lp.x = clampInt(prefs.getInt("ov_x", dp(10)), 0, Math.max(0, dm.widthPixels - dp(80)));
+            lp.y = clampInt(prefs.getInt("ov_y", dp(72)), 0, Math.max(0, dm.heightPixels - dp(60)));
+            overlayLp = lp;
 
             root.setOnTouchListener(new View.OnTouchListener() {
                 float downRawX, downRawY;
@@ -2378,25 +2573,20 @@ public class CaptureService extends Service {
                         case MotionEvent.ACTION_MOVE:
                             int dx = (int) (ev.getRawX() - downRawX);
                             int dy = (int) (ev.getRawY() - downRawY);
-                            if (Math.abs(dx) > dp(4) || Math.abs(dy) > dp(4)) moved = true;
+                            if (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6)) moved = true;
                             if (moved) {
-                                lp.x = startX + dx; lp.y = startY + dy;
+                                android.util.DisplayMetrics cur = getResources().getDisplayMetrics();
+                                lp.x = clampInt(startX + dx, 0, Math.max(0, cur.widthPixels - dp(60)));
+                                lp.y = clampInt(startY + dy, 0, Math.max(0, cur.heightPixels - dp(48)));
                                 try { if (wm != null && overlay != null) wm.updateViewLayout(overlay, lp); } catch (Exception ignored) {}
                             }
                             return true;
                         case MotionEvent.ACTION_UP:
-                            if (!moved && (ev.getEventTime() - downAt) < 350) {
-                                // Tap (no drag): toggle compact <-> expanded overlay.
+                            if (moved) {
+                                prefs.edit().putInt("ov_x", lp.x).putInt("ov_y", lp.y).apply();
+                            } else if ((ev.getEventTime() - downAt) < 350) {
                                 overlayExpanded = !overlayExpanded;
-                                if (tvText != null) {
-                                    tvText.setMaxLines(overlayExpanded ? 5 : 2);
-                                    tvText.setTextSize(overlayExpanded ? 14 : 13);
-                                }
-                                if (tvStatus != null) {
-                                    tvStatus.setMaxLines(overlayExpanded ? 2 : 1);
-                                    tvStatus.setTextSize(overlayExpanded ? 11 : 9);
-                                }
-                                try { root.requestLayout(); } catch (Exception ignored) {}
+                                applyOverlayStyle();
                             }
                             return true;
                         default:
@@ -2406,6 +2596,7 @@ public class CaptureService extends Service {
             });
 
             overlay = root;
+            applyOverlayStyle();
             wm.addView(overlay, lp);
         } catch (Exception e) {
             Log.w(TAG, "overlay failed: " + e);
@@ -2417,6 +2608,8 @@ public class CaptureService extends Service {
             if (wm != null && overlay != null) wm.removeView(overlay);
         } catch (Exception ignored) {}
         overlay = null;
+        overlayLp = null;
+        overlayBg = null;
         tvText = null;
         tvStatus = null;
     }

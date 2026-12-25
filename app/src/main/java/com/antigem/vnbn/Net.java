@@ -325,8 +325,7 @@ public final class Net {
     // ------------------------------------------------------------ socket + TLS
 
     private static Socket tryConnectIps(Store st, String host, int port, List<String> ips, List<String> tried,
-                                        long deadline, Abort abort) {
-        IOException last = null;
+                                        long deadline, Abort abort, AtomicReference<String> lastErrOut) {
         for (String ip : ips) {
             if (ip == null || ip.trim().isEmpty()) continue;
             ip = ip.trim();
@@ -346,12 +345,11 @@ public final class Net {
                 return s;
             } catch (Exception e) {
                 if (s != null) { try { s.close(); } catch (Exception ignored) {} }
-                last = (e instanceof IOException) ? (IOException) e : new IOException(String.valueOf(e.getMessage()));
+                if (lastErrOut != null) {
+                    String em = e.getMessage();
+                    lastErrOut.set(e.getClass().getSimpleName() + (em == null || em.isEmpty() ? "" : ": " + em));
+                }
             }
-        }
-        if (last != null) {
-            // Annotate only if it is a connect failure; caller mostly inspects the exception type.
-            return null;
         }
         return null;
     }
@@ -359,9 +357,10 @@ public final class Net {
     private static Socket connectDirect(Store st, String host, int port, int timeoutMs, Abort abort) throws IOException {
         if (abort == null) abort = NONE;
         List<String> tried = new ArrayList<>();
+        AtomicReference<String> lastErr = new AtomicReference<>("");
         long deadline = System.currentTimeMillis() + Math.max(2500L, timeoutMs + 1000L);
         List<String> ips = resolve(st, host, false);
-        Socket s = tryConnectIps(st, host, port, ips, tried, deadline, abort);
+        Socket s = tryConnectIps(st, host, port, ips, tried, deadline, abort, lastErr);
         if (s != null) return s;
         if (abort.aborted()) throw new IOException("stale");
         // System DNS may be stale/poisoned or all its addresses unreachable: try last-good + DoH answers.
@@ -372,11 +371,12 @@ public final class Net {
         List<String> fresh = new ArrayList<>();
         for (String ip : extra) if (!tried.contains(ip)) fresh.add(ip);
         if (!fresh.isEmpty() && System.currentTimeMillis() < deadline + 1500) {
-            s = tryConnectIps(st, host, port, fresh, tried, deadline + 1500, abort);
+            s = tryConnectIps(st, host, port, fresh, tried, deadline + 1500, abort, lastErr);
             if (s != null) return s;
         }
         if (abort.aborted()) throw new IOException("stale");
-        throw new ConnectException("সংযোগ হয়নি: " + host);
+        String detail = lastErr.get();
+        throw new ConnectException("সংযোগ হয়নি: " + host + (detail == null || detail.isEmpty() ? "" : " (" + detail + ")"));
     }
 
     public static SSLSocket tlsWrap(Socket plain, String host, int port, int readTimeoutMs) throws IOException {
@@ -587,23 +587,46 @@ public final class Net {
                         + "Connection: close\r\n\r\n";
                 os.write(req.getBytes(StandardCharsets.US_ASCII));
                 os.flush();
+                InputStream bin = new BufferedInputStream(s.getInputStream(), 4096);
+                String status = readHttpLine(bin, 2048);
+                if (status == null) return "";
+                Map<String, String> rh = new java.util.HashMap<>();
+                readHeaders(bin, rh);
+                boolean chunked = false;
+                String te = rh.get("transfer-encoding");
+                if (te != null && te.toLowerCase().contains("chunked")) chunked = true;
+                long clen = -1;
+                String cl = rh.get("content-length");
+                if (!chunked && cl != null) {
+                    try { clen = Long.parseLong(cl.trim()); } catch (Exception ignored) {}
+                }
+                InputStream bodyIn = chunked ? new ChunkedInputStream(bin)
+                        : (clen >= 0 ? new LimitedInputStream(bin, clen) : bin);
                 byte[] buf = new byte[4096];
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                InputStream in = s.getInputStream();
                 int n;
                 try {
-                    while ((n = in.read(buf)) != -1 && bos.size() < 65536) bos.write(buf, 0, n);
-                } catch (SocketTimeoutException ignored) {
-                    // Server answered but held the connection open: keep the partial body.
+                    while ((n = bodyIn.read(buf)) != -1 && bos.size() < 65536) bos.write(buf, 0, n);
+                } catch (SocketTimeoutException | EOFException ignored) {
+                    // Server answered but closed/held connection: keep bytes read so far.
                 }
-                String resp = new String(bos.toByteArray(), StandardCharsets.UTF_8);
-                int sp = resp.indexOf("\r\n\r\n");
-                return sp >= 0 ? resp.substring(sp + 4) : resp;
+                return new String(bos.toByteArray(), StandardCharsets.UTF_8);
             } finally {
                 try { s.close(); } catch (Exception ignored) {}
             }
         } finally {
             try { plain.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    /** Compute RFC 6455 Sec-WebSocket-Accept for verifying WebSocket upgrade responses. */
+    public static String computeWsAcceptKey(String wsKey) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-1");
+            byte[] digest = md.digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.US_ASCII));
+            return java.util.Base64.getEncoder().encodeToString(digest);
+        } catch (Exception e) {
+            return null;
         }
     }
 

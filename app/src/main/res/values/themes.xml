@@ -1,3 +1,12 @@
 <resources>
-    <style name="Theme.Vnbn" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.Vnbn" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#090D16</item>
+        <item name="android:colorBackground">#090D16</item>
+        <item name="android:statusBarColor">#090D16</item>
+        <item name="android:navigationBarColor">#090D16</item>
+        <item name="android:colorPrimary">#22D3EE</item>
+        <item name="android:colorAccent">#8B5CF6</item>
+        <item name="android:textColorPrimary">#F1F5F9</item>
+        <item name="android:textColorSecondary">#94A3B8</item>
+    </style>
 </resources>
