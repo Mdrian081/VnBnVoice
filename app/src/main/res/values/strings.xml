@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">VN বাংলা ভয়েস</string>
+    <string name="a11y_label">VN বাংলা ভয়েস ফাস্ট মোড</string>
+    <string name="a11y_desc">গেমের ডায়ালগের লেখা সরাসরি পড়ে দ্রুত বাংলায় অনুবাদ করে ভয়েসে বলতে সাহায্য করে। স্ক্রিন শেয়ার পদ্ধতিও আগের মতোই কাজ করে।</string>
+</resources>
